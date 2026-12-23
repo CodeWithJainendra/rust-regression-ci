@@ -1,0 +1,140 @@
+name: Rust regression checks
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/verify.yml']
+
+permissions: {}
+concurrency:
+  group: rust-replay
+  cancel-in-progress: false
+
+jobs:
+  test:
+    if: github.ref == 'refs/heads/main' && github.repository == 'CodeWithJainendra/rust-regression-ci'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 65
+    strategy:
+      fail-fast: false
+      matrix:
+        revision: [original, patched]
+        suite: [base, new]
+    name: ${{ matrix.revision }} / ${{ matrix.suite }}
+    env:
+      REVISION: ${{ matrix.revision }}
+      SUITE: ${{ matrix.suite }}
+    steps:
+      - name: Verify private inputs
+        env:
+          PART_A: ${{ secrets.REPLAY_PART_A }}
+          PART_B: ${{ secrets.REPLAY_PART_B }}
+          PART_C: ${{ secrets.REPLAY_PART_C }}
+        shell: python
+        run: |
+          import os, base64, lzma, json, hashlib
+          from pathlib import Path
+          encoded = ''.join(os.environ['PART_'+k] for k in 'ABC')
+          raw = lzma.decompress(base64.b64decode(encoded, validate=True))
+          if hashlib.sha256(raw).hexdigest() != '26a26c6ebbc1ed578da24eeefefc612881ee8ff7eeb92605289627a37f2a2435':
+              raise SystemExit('Input revision mismatch')
+          files = json.loads(raw)
+          root = Path('bundle')
+          root.mkdir(mode=0o700)
+          for name in ('Dockerfile', 'description.md', 'task.json', 'test.patch', 'solution.patch'):
+              (root/name).write_bytes(files[name].encode())
+          print('All five input files verified')
+
+      - name: Fetch the pinned source and validate both diffs
+        shell: bash
+        run: |
+          set -euo pipefail
+          pin=8909d7283288dceb397bbbd10aae746b77529c16
+          git init -q upstream
+          git -C upstream fetch --no-tags --depth=1 https://github.com/quickwit-oss/tantivy.git "$pin"
+          test "$(git -C upstream rev-parse FETCH_HEAD)" = "$pin"
+          mkdir source changes
+          git -C upstream archive FETCH_HEAD | tar -x -C source
+          git -C upstream checkout --quiet --detach FETCH_HEAD
+          (
+            cd upstream
+            git apply --index --whitespace=error-all ../bundle/test.patch
+            git apply --check --whitespace=error-all ../bundle/solution.patch
+            if [ "$REVISION" = patched ]; then
+              git apply --index --whitespace=error-all ../bundle/solution.patch
+            fi
+            git diff --cached --check
+            git diff --cached --name-only -z | tar -cf - --null -T - | tar -xf - -C ../changes
+          ) >apply.log 2>&1
+          bash -n changes/test.sh
+          test -x changes/test.sh
+
+      - name: Build the test image from unchanged source
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! docker build --no-cache --pull --platform linux/amd64 -f bundle/Dockerfile -t regression:local source >build.log 2>&1; then
+            grep -Eio 'no space left on device|too many requests|access denied|manifest unknown|failed to resolve|timed out|error\[E[0-9]+\]|failed to download|could not compile|failed to get|unauthorized|service unavailable' build.log | sort -u || true
+            exit 1
+          fi
+          docker image inspect --format='{{.Id}}' regression:local
+
+      - name: Run seven clean replays and one unprivileged replay
+        shell: python
+        run: |
+          import os, sys, subprocess, hashlib, re
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+          suite, revision = os.environ['SUITE'], os.environ['REVISION']
+          size, expected = {
+              'base': (21, '01357ea662946e86c91df18359ad413f46123ce3636052b4b5fec9865e1bf865'),
+              'new': (50, '9ac96e88cc0131049abee1b45cbfcd46062e3e0a8d9c40fc38b19d5a20f2ba0f')
+          }[suite]
+          negative = (suite, revision) == ('new', 'original')
+          def report(line):
+              print(line, flush=True)
+              with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as out:
+                  print(line, file=out)
+          report(f'### {revision} / {suite}')
+          report('| Replay | UID | Exit | Passed | Failed | Errors | Skipped | IDs |')
+          report('|---:|---:|---:|---:|---:|---:|---:|---|')
+          for i, uid in enumerate([0]*7+[1000], 1):
+              out = Path(f'run-{i}').resolve()
+              out.mkdir()
+              out.chmod(0o777)
+              cmd = ['docker','run','--rm','--network=none','--platform=linux/amd64',
+                     '--user',f'{uid}:{uid}','-v',f'{Path("changes").resolve()}:/changes:ro',
+                     '-v',f'{out}:/results','--entrypoint','/bin/bash','regression:local',
+                     '-ec','cp -R /changes/. /app/ && exec ./test.sh "$1" --output_path /results/report.xml',
+                     'run',suite]
+              with open('runner.log','wb') as log:
+                  rc = subprocess.run(cmd,stdout=log,stderr=subprocess.STDOUT,timeout=800).returncode
+              path = out/'report.xml'
+              messages = Path('runner.log').read_text(errors='replace')
+              def fail(reason):
+                  codes = sorted(set(re.findall(r'error\[E[0-9]+\]|permission denied|no space left on device|not found|out of memory|timed out|could not compile|unexpected test content|failed to resolve|read-only file system|failed to download|signal: 9',messages,re.I)))
+                  print(f'::error::{reason}, exit {rc}, categories {codes[:12]}')
+                  sys.exit(1)
+              if path.is_symlink() or not path.is_file() or path.stat().st_size > 32000000:
+                  fail('Missing or invalid report')
+              try:
+                  tree = ET.parse(path)
+              except ET.ParseError:
+                  fail('Malformed report')
+              cases = list(tree.iter('testcase'))
+              ids = sorted(c.get('classname','')+'::'+c.get('name','') for c in cases)
+              valid = len(set(ids)) == len(ids) == size and hashlib.sha256('\n'.join(ids).encode()).hexdigest() == expected
+              failed, errors, skipped = [sum(c.find(tag) is not None for c in cases) for tag in ('failure','error','skipped')]
+              passed = len(cases)-failed-errors-skipped
+              report(f'| {i} | {uid} | {rc} | {passed} | {failed} | {errors} | {skipped} | {valid} |')
+              if not valid or errors or skipped:
+                  fail('Invalid test inventory or infrastructure failure')
+              if negative:
+                  if not (0 < rc < 124 and failed == size and passed == 0):
+                      fail('Unexpected baseline success or broken negative control')
+              elif rc != 0 or passed != size:
+                  indexes = [n for n, c in enumerate(sorted(cases, key=lambda c: c.get('name',''))) if c.find('failure') is not None]
+                  print('Failed indices in sorted suite:', indexes)
+                  fail('Regression or reference failure')
+          report('All eight replays matched the expected result.')

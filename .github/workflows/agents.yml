@@ -1,0 +1,131 @@
+name: Independent agent verification
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/agents.yml']
+
+permissions: {}
+concurrency:
+  group: agent-verification
+  cancel-in-progress: false
+
+jobs:
+  test:
+    if: github.ref == 'refs/heads/main' && github.repository == 'CodeWithJainendra/rust-regression-ci'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 65
+    strategy:
+      fail-fast: false
+      matrix:
+        case: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+    name: Case ${{ matrix.case }}
+    env:
+      CASE_ID: ${{ matrix.case }}
+    steps:
+      - name: Verify private inputs
+        env:
+          EXTRA: ${{ secrets.AGENT_AGENTS }}
+          PART_A: ${{ secrets.REPLAY_PART_A }}
+          PART_B: ${{ secrets.REPLAY_PART_B }}
+          PART_C: ${{ secrets.REPLAY_PART_C }}
+        shell: python
+        run: |
+          import os, base64, lzma, json, hashlib
+          from pathlib import Path
+          encoded = ''.join(os.environ['PART_'+k] for k in 'ABC')
+          raw = lzma.decompress(base64.b64decode(encoded, validate=True))
+          if hashlib.sha256(raw).hexdigest() != '26a26c6ebbc1ed578da24eeefefc612881ee8ff7eeb92605289627a37f2a2435':
+              raise SystemExit('Input revision mismatch')
+          files = json.loads(raw)
+          root = Path('bundle')
+          root.mkdir(mode=0o700)
+          for name in ('Dockerfile', 'description.md', 'task.json', 'test.patch', 'solution.patch'):
+              (root/name).write_bytes(files[name].encode())
+          extra = lzma.decompress(base64.b64decode(os.environ['EXTRA'], validate=True))
+          if hashlib.sha256(extra).hexdigest() != '755587dc072214a79179f94a5b3e5b7c092fc8668a8c465288dba0815448f2e8':
+              raise SystemExit('Supplement revision mismatch')
+          review = Path('review')
+          review.mkdir(mode=0o700)
+          data = json.loads(extra)
+          case = int(os.environ['CASE_ID'])
+          for name in ['reviewer.py', 'mutate.py', 'compat.rs', 'solution.rs', 'trial.rs', 'prior.rs', 'diagnostic.rs', 'base.json', 'new.json', 'previous.json']:
+              (review/name).write_text(data[name])
+          if case not in (0,2,12):
+              for name in ('test.patch','solution.patch','description.md'):
+                  delta, expected = data[name]
+                  lines = files[name].splitlines(True)
+                  for a,b,pieces in reversed(delta):
+                      lines[a:b] = pieces
+                  raw = ''.join(lines).encode()
+                  if hashlib.sha256(raw).hexdigest() != expected:
+                      raise SystemExit('Revision mismatch')
+                  (root/name).write_bytes(raw)
+          if case in (0,1,4,5,7,8):
+              (root/'solution.patch').unlink()
+          print('Selected inputs verified')
+
+      - name: Fetch the pinned source and validate both diffs
+        shell: bash
+        run: |
+          set -euo pipefail
+          pin=8909d7283288dceb397bbbd10aae746b77529c16
+          git init -q upstream
+          git -C upstream fetch --no-tags --depth=1 https://github.com/quickwit-oss/tantivy.git "$pin"
+          test "$(git -C upstream rev-parse FETCH_HEAD)" = "$pin"
+          mkdir source changes
+          git -C upstream archive FETCH_HEAD | tar -x -C source
+          git -C upstream checkout --quiet --detach FETCH_HEAD
+          (
+            cd upstream
+            git apply --index --whitespace=error-all ../bundle/test.patch
+            if [ -f ../bundle/solution.patch ]; then
+              git apply --index --whitespace=error-all ../bundle/solution.patch
+            fi
+            git diff --cached --check
+            git diff --cached --name-only -z | tar -cf - --null -T - | tar -xf - -C ../changes
+          ) >apply.log 2>&1
+          bash -n changes/test.sh
+          test -x changes/test.sh
+
+      - name: Build the test image from unchanged source
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! docker build --no-cache --pull --platform linux/amd64 -f bundle/Dockerfile -t regression:local source >build.log 2>&1; then
+            grep -Eio 'no space left on device|too many requests|access denied|manifest unknown|failed to resolve|timed out|error\[E[0-9]+\]|failed to download|could not compile|failed to get|unauthorized|service unavailable' build.log | sort -u || true
+            exit 1
+          fi
+          docker image inspect --format='{{.Id}}' regression:local
+
+      - name: Run isolated probes and verify all reports
+        shell: python
+        run: |
+          import os,re,subprocess
+          from pathlib import Path
+          n=int(os.environ['CASE_ID'])
+          labels=['Previous tests with control A','Revised tests with control A','Previous tests with control B','Revised tests with control B','Prior regression control','Upstream probes without reference','Reference probes','Original baseline','Original feature tests','Patched baseline','Patched feature tests','Patched regression control','Earlier reference diagnostics']
+          def report(line):
+              print(line,flush=True)
+              with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:
+                  print(line,file=f)
+          report(f'### Case {n} · {labels[n]}')
+          for i in range(6 if n in (7,8,9,10) else 1):
+              uid=1000 if i==5 else 0
+              cmd=['docker','run','--rm','--network=none','--platform=linux/amd64',
+                   '--user',f'{uid}:{uid}','-v',f'{Path("changes").resolve()}:/changes:ro',
+                   '-v',f'{Path("review").resolve()}:/review:ro',
+                   '--entrypoint','/bin/bash','regression:local','-ec',
+                   'cp -R /changes/. /app/ && exec python3 /review/reviewer.py "$1"','run',str(n)]
+              with open('report.log','wb') as log:
+                  rc=subprocess.run(cmd,stdout=log,stderr=subprocess.STDOUT,timeout=1200).returncode
+              s=Path('report.log').read_text(errors='replace')
+              rows=re.findall(r'^OBS (\d+) (\d+) (\d+) ([01])$',s,re.M)
+              for j,row in enumerate(rows):
+                  a,b,c,ok=map(int,row)
+                  report(f'- Run {i+1}.{j+1} · UID {uid} · Passed {a} · Failed {b} · Skipped {c} · Expected {ok==1}')
+              if rc or len(rows)!=(5 if n==6 else 1) or not all(row[3]=='1' for row in rows):
+                  codes=sorted(set(re.findall(r'error\[E\d+\]|review_\w{1,12}\.rs:\d+:\d+|probe_\d+ \.\.\. FAILED|permission denied|no space left on device|could not compile|timed out|signal: 9|AssertionError|FileNotFoundError|SyntaxError|reviewer.py", line \d+|INDEX [0-9 ]{1,160}|main.rs:\d+:\d+|numeric_fields_\w{6}.rs:\d+:\d+',s,re.I)))
+                  report('Diagnostics '+str(codes[:25]))
+                  raise SystemExit(1)

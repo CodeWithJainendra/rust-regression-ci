@@ -1,4 +1,4 @@
-name: Independent agent verification
+name: Agent verification with isolated controls
 
 on:
   workflow_dispatch:
@@ -26,7 +26,7 @@ jobs:
     steps:
       - name: Verify private inputs
         env:
-          EXTRA: ${{ secrets.AGENT_AGENTS }}
+          EXTRA: ${{ secrets.AGENT_VALIDATED }}
           PART_A: ${{ secrets.REPLAY_PART_A }}
           PART_B: ${{ secrets.REPLAY_PART_B }}
           PART_C: ${{ secrets.REPLAY_PART_C }}
@@ -44,7 +44,7 @@ jobs:
           for name in ('Dockerfile', 'description.md', 'task.json', 'test.patch', 'solution.patch'):
               (root/name).write_bytes(files[name].encode())
           extra = lzma.decompress(base64.b64decode(os.environ['EXTRA'], validate=True))
-          if hashlib.sha256(extra).hexdigest() != '755587dc072214a79179f94a5b3e5b7c092fc8668a8c465288dba0815448f2e8':
+          if hashlib.sha256(extra).hexdigest() != '553d6895ae1a934f95ac21b7e05a00d78539245a8d5448ffec8ee6b8da170cfa':
               raise SystemExit('Supplement revision mismatch')
           review = Path('review')
           review.mkdir(mode=0o700)
@@ -93,10 +93,17 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if ! docker build --no-cache --pull --platform linux/amd64 -f bundle/Dockerfile -t regression:local source >build.log 2>&1; then
-            grep -Eio 'no space left on device|too many requests|access denied|manifest unknown|failed to resolve|timed out|error\[E[0-9]+\]|failed to download|could not compile|failed to get|unauthorized|service unavailable' build.log | sort -u || true
-            exit 1
-          fi
+          for attempt in 1 2 3; do
+            if docker build --no-cache --pull --platform linux/amd64 -f bundle/Dockerfile -t regression:local source >build.log 2>&1; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ] || ! grep -Eqi 'too many requests|failed to resolve|timed out|service unavailable' build.log; then
+              grep -Eio 'no space left on device|too many requests|access denied|manifest unknown|failed to resolve|timed out|failed to download|could not compile|failed to get|service unavailable' build.log | sort -u || true
+              exit 1
+            fi
+            echo 'Transient image fetch failure, backing off'
+            sleep "$((attempt * 40 + RANDOM % 15))"
+          done
           docker image inspect --format='{{.Id}}' regression:local
 
       - name: Run isolated probes and verify all reports
@@ -126,6 +133,6 @@ jobs:
                   a,b,c,ok=map(int,row)
                   report(f'- Run {i+1}.{j+1} · UID {uid} · Passed {a} · Failed {b} · Skipped {c} · Expected {ok==1}')
               if rc or len(rows)!=(5 if n==6 else 1) or not all(row[3]=='1' for row in rows):
-                  codes=sorted(set(re.findall(r'error\[E\d+\]|review_\w{1,12}\.rs:\d+:\d+|probe_\d+ \.\.\. FAILED|permission denied|no space left on device|could not compile|timed out|signal: 9|AssertionError|FileNotFoundError|SyntaxError|reviewer.py", line \d+|INDEX [0-9 ]{1,160}|main.rs:\d+:\d+|numeric_fields_\w{6}.rs:\d+:\d+',s,re.I)))
+                  codes=sorted(set(re.findall(r'expected one of|expected .;. |expected expression|unexpected closing delimiter|mismatched closing delimiter|error\[E\d+\]|review_\w{1,12}\.rs:\d+:\d+|probe_\d+ \.\.\. FAILED|permission denied|no space left on device|could not compile|timed out|signal: 9|AssertionError|FileNotFoundError|SyntaxError|reviewer.py", line \d+|INDEX [0-9 ]{1,160}|main.rs:\d+:\d+|numeric_fields_\w{6}.rs:\d+:\d+',s,re.I)))
                   report('Diagnostics '+str(codes[:25]))
                   raise SystemExit(1)

@@ -8,7 +8,7 @@ on:
 
 permissions: {}
 concurrency:
-  group: agent-verification
+  group: agent-compatibility
   cancel-in-progress: false
 
 jobs:
@@ -52,6 +52,8 @@ jobs:
           case = int(os.environ['CASE_ID'])
           for name in ['reviewer.py', 'mutate.py', 'compat.rs', 'solution.rs', 'trial.rs', 'prior.rs', 'diagnostic.rs', 'base.json', 'new.json', 'previous.json']:
               (review/name).write_text(data[name])
+          # Keep the host directory private. Mount its read-only files separately
+          # so that the container user can open its runner and test inventory.
           if case not in (0,2,12):
               for name in ('test.patch','solution.patch','description.md'):
                   delta, expected = data[name]
@@ -118,11 +120,12 @@ jobs:
               with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:
                   print(line,file=f)
           report(f'### Case {n} · {labels[n]}')
-          for i in range(6 if n in (7,8,9,10) else 1):
-              uid=1000 if i==5 else 0
+          # Exercise unprivileged access first, then repeat the suite as root.
+          uids = [1000,0,0,0,0,0] if n in (7,8,9,10) else [0]
+          for i,uid in enumerate(uids):
               cmd=['docker','run','--rm','--network=none','--platform=linux/amd64',
                    '--user',f'{uid}:{uid}','-v',f'{Path("changes").resolve()}:/changes:ro',
-                   '-v',f'{Path("review").resolve()}:/review:ro',
+                   *(v for path in Path('review').iterdir() for v in ('-v',f'{path.resolve()}:/review/{path.name}:ro')),
                    '--entrypoint','/bin/bash','regression:local','-ec',
                    'cp -R /changes/. /app/ && exec python3 /review/reviewer.py "$1"','run',str(n)]
               with open('report.log','wb') as log:
